@@ -1,0 +1,28 @@
+[Unit]
+Description=claude-chat MCP server (inter-session chat for Claude Code)
+After=network.target
+
+[Service]
+Type=simple
+# %h is the user's home directory. Adjust if you cloned somewhere else.
+WorkingDirectory=%h/work/exps/claude-chat
+ExecStart=%h/work/exps/claude-chat/.venv/bin/python \
+    %h/work/exps/claude-chat/mcp_server.py --port 8765
+
+Restart=on-failure
+RestartSec=2
+
+# A user unit already runs unprivileged, and the Protect*/capability-dropping
+# directives need privileges it does not have (they fail with 218/CAPABILITIES).
+# These are the ones that work in user scope.
+NoNewPrivileges=true
+PrivateTmp=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=claude-chat
+
+[Install]
+WantedBy=default.target

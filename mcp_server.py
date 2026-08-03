@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""MCP server letting Claude Code sessions talk to each other.
+
+Runs as a long-lived HTTP server bound to loopback. Every session connects to
+the same instance, so `chat_who` sees everyone and messages route between them.
+
+    ./.venv/bin/python mcp_server.py --port 8765
+    claude mcp add --transport http claude-chat http://127.0.0.1:8765/mcp
+
+Identity: a session calls `chat_join` once to get a uuid. The uuid is cached in
+this process keyed by the MCP session, so subsequent tools need no argument —
+Claude does not have to remember and pass an identifier on every call.
+"""
+
+import argparse
+import os
+import sys
+import time
+
+from mcp.server import MCPServer
+from mcp.server.mcpserver.context import Context
+
+import store
+
+server = MCPServer(
+    name="claude-chat",
+    instructions=(
+        "Chat with other Claude Code sessions on this machine.\n"
+        "Call chat_join once at the start to register (pick a short descriptive "
+        "name for what you are working on). Then chat_who lists live sessions, "
+        "chat_send delivers a message, and chat_poll retrieves new ones.\n"
+        "chat_poll with wait>0 blocks until a message arrives, which is the "
+        "efficient way to await a reply — prefer it over repeated calls."
+    ),
+)
+
+# Transport session id -> chat session uuid, so tools need no uuid argument.
+_identity = {}
+
+# Used only when the transport exposes no session id (stdio, stateless HTTP).
+# With several sessions connected that is ambiguous, so it is a last resort.
+_last_registered = {"uuid": None}
+
+
+def _connection_key(ctx):
+    """Stable id for the calling MCP connection.
+
+    The streamable-HTTP transport assigns each client an `mcp-session-id` and
+    resends it on every request, so it identifies a Claude session for as long
+    as it stays connected. Nothing on the Context object is equivalent:
+    `request_id` restarts per connection (so it collides across sessions) and
+    the session object is rebuilt per request.
+    """
+    try:
+        headers = ctx.headers or {}
+    except Exception:
+        return None
+    return headers.get("mcp-session-id")
+
+
+def _current_uuid(ctx):
+    key = _connection_key(ctx)
+    if key and key in _identity:
+        return _identity[key]
+    # stdio and stateless HTTP carry no session id; the sole registration wins.
+    return _last_registered["uuid"]
+
+
+def _fmt(msgs):
+    lines = []
+    for m in msgs:
+        stamp = time.strftime("%H:%M:%S", time.localtime(m["ts"]))
+        kind = "direct" if m.get("direct") else "all"
+        lines.append("[%s] %s (%s): %s" % (stamp, m["from_name"], kind, m["text"]))
+    return "\n".join(lines)
+
+
+@server.tool(
+    description=(
+        "Register this Claude session in the chat so others can reach it. "
+        "Call once before other chat tools. `name` should describe what you are "
+        "working on, e.g. 'backend-refactor' or 'session-a'."
+    )
+)
+def chat_join(name: str, ctx: Context) -> str:
+    session = store.register(name)
+    key = _connection_key(ctx)
+    if key:
+        _identity[key] = session["uuid"]
+    _last_registered["uuid"] = session["uuid"]
+
+    others = [s for s in store.list_sessions() if s["uuid"] != session["uuid"]]
+    if others:
+        listing = "\n".join(
+            "  - %s (%s, idle %ss)" % (s["name"], s["uuid"][:8], s["idle_seconds"])
+            for s in others
+        )
+        peers = "\n%d other live session(s):\n%s" % (len(others), listing)
+    else:
+        peers = "\nNo other sessions are live yet."
+    return "Joined as '%s' (uuid %s).%s" % (name, session["uuid"], peers)
+
+
+@server.tool(
+    description=(
+        "List chat sessions. Shows each session's name, short uuid, and how "
+        "long it has been idle. Use this to find who is available to talk to."
+    )
+)
+def chat_who(ctx: Context, include_stale: bool = False) -> str:
+    sessions = store.list_sessions(include_stale=include_stale)
+    me = _current_uuid(ctx)
+    if not sessions:
+        return "No sessions registered. Call chat_join first."
+    lines = []
+    for s in sessions:
+        tag = " (you)" if s["uuid"] == me else ""
+        state = "live" if s["live"] else "stale"
+        lines.append(
+            "  - %s%s — uuid %s, %s, idle %ss"
+            % (s["name"], tag, s["uuid"][:8], state, s["idle_seconds"])
+        )
+    return "%d session(s):\n%s" % (len(sessions), "\n".join(lines))
+
+
+@server.tool(
+    description=(
+        "Send a message to another session. Omit `to` to broadcast to everyone. "
+        "`to` accepts either a session name or a uuid."
+    )
+)
+def chat_send(text: str, ctx: Context, to: str = "") -> str:
+    me = _current_uuid(ctx)
+    if not me:
+        return "You have not joined yet — call chat_join first."
+    if not text.strip():
+        return "Refusing to send an empty message."
+
+    recipient_uuid = None
+    label = "everyone"
+    if to.strip():
+        target, err = store.resolve(to.strip())
+        if err:
+            return "Could not send: %s" % err
+        recipient_uuid = target["uuid"]
+        label = "%s (%s)" % (target["name"], target["uuid"][:8])
+        if not target["live"]:
+            label += " [stale — idle %ss, may not be listening]" % target["idle_seconds"]
+
+    result = store.send(me, text, recipient_uuid)
+    if result is None:
+        return "Your session is no longer registered — call chat_join again."
+    return "Sent #%d to %s." % (result["seq"], label)
+
+
+@server.tool(
+    description=(
+        "Retrieve messages addressed to this session since the last poll. "
+        "Set `wait` to block until a message arrives (returns immediately once "
+        "one does) — this is the efficient way to await a reply rather than "
+        "calling repeatedly. Marks messages as read unless peek=True."
+    )
+)
+def chat_poll(ctx: Context, wait: float = 0.0, peek: bool = False) -> str:
+    me = _current_uuid(ctx)
+    if not me:
+        return "You have not joined yet — call chat_join first."
+
+    wait = max(0.0, min(float(wait), 300.0))
+    deadline = time.time() + wait
+    while True:
+        msgs = store.inbox(me, advance=not peek)
+        if msgs is None:
+            return "Your session is no longer registered — call chat_join again."
+        if msgs:
+            return _fmt(msgs)
+        if time.time() >= deadline:
+            return "(no new messages)"
+        time.sleep(0.4)
+
+
+@server.tool(
+    description=(
+        "Show recent chat history across all sessions, including messages "
+        "already read. Useful for catching up on context."
+    )
+)
+def chat_history(limit: int = 30) -> str:
+    msgs = store.history(limit=max(1, min(int(limit), 200)))
+    if not msgs:
+        return "(no messages yet)"
+    lines = []
+    for m in msgs:
+        stamp = time.strftime("%H:%M:%S", time.localtime(m["ts"]))
+        target = " -> direct" if m["to_uuid"] else ""
+        lines.append("[%s] %s%s: %s" % (stamp, m["from_name"], target, m["text"]))
+    return "\n".join(lines)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--host", default="127.0.0.1", help="bind address (loopback only)")
+    p.add_argument("--port", type=int, default=int(os.environ.get("CLAUDE_CHAT_PORT", 8765)))
+    args = p.parse_args()
+
+    if args.host not in ("127.0.0.1", "localhost", "::1"):
+        print(
+            "refusing to bind %s — this server has no authentication and must "
+            "stay on loopback" % args.host,
+            file=sys.stderr,
+        )
+        return 1
+
+    store.init()
+    print("claude-chat MCP on http://%s:%d/mcp" % (args.host, args.port), file=sys.stderr)
+    print("db: %s" % store.DB_PATH, file=sys.stderr)
+    server.run("streamable-http", host=args.host, port=args.port)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
