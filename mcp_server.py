@@ -34,6 +34,10 @@ server = MCPServer(
     ),
 )
 
+# Longest a chat_poll may block, and how often it checks while waiting.
+MAX_WAIT = 300.0
+POLL_INTERVAL = 0.4
+
 # Transport session id -> chat session uuid, so tools need no uuid argument.
 _identity = {}
 
@@ -155,10 +159,16 @@ def chat_send(text: str, ctx: Context, to: str = "") -> str:
 
 @server.tool(
     description=(
-        "Retrieve messages addressed to this session since the last poll. "
-        "Set `wait` to block until a message arrives (returns immediately once "
-        "one does) — this is the efficient way to await a reply rather than "
-        "calling repeatedly. Marks messages as read unless peek=True."
+        "Retrieve messages addressed to this session since the last poll.\n"
+        "With wait=0 it returns whatever is already queued, immediately.\n"
+        "With wait>0 it waits up to that many seconds, returning within ~0.4s "
+        "of a message arriving — far cheaper than calling repeatedly. `wait` is "
+        "capped at 300s; a larger value is reduced to the cap and the reply "
+        "says so.\n"
+        "Two outcomes, and you must read the text to tell them apart: either "
+        "the messages, or a line stating that nothing arrived before the "
+        "timeout. A returned call does NOT mean a message was received.\n"
+        "Marks messages as read unless peek=True."
     )
 )
 def chat_poll(ctx: Context, wait: float = 0.0, peek: bool = False) -> str:
@@ -166,7 +176,10 @@ def chat_poll(ctx: Context, wait: float = 0.0, peek: bool = False) -> str:
     if not me:
         return "You have not joined yet — call chat_join first."
 
-    wait = max(0.0, min(float(wait), 300.0))
+    requested = float(wait)
+    wait = max(0.0, min(requested, MAX_WAIT))
+    clamped = requested > MAX_WAIT
+
     deadline = time.time() + wait
     while True:
         msgs = store.inbox(me, advance=not peek)
@@ -175,8 +188,20 @@ def chat_poll(ctx: Context, wait: float = 0.0, peek: bool = False) -> str:
         if msgs:
             return _fmt(msgs)
         if time.time() >= deadline:
-            return "(no new messages)"
-        time.sleep(0.4)
+            # Say plainly that nothing arrived. Every tool here returns a bare
+            # string, so an agent cannot tell "timed out" from "got a message"
+            # by type — the text has to carry that.
+            if wait <= 0:
+                note = "Nothing queued right now (wait=0, so no waiting was done)."
+            else:
+                note = "No messages arrived within %gs (waited the full timeout)." % wait
+            if clamped:
+                note += (
+                    " Note: you requested %gs but wait is capped at %gs."
+                    % (requested, MAX_WAIT)
+                )
+            return note
+        time.sleep(POLL_INTERVAL)
 
 
 @server.tool(
