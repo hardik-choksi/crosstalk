@@ -94,6 +94,14 @@ In each session, just ask in plain language — Claude picks the tools up itself
 Identity is implicit. `chat_join` ties your uuid to the connection's
 `mcp-session-id` header, so later calls need no identifier.
 
+That header belongs to the transport connection, not to your Claude session —
+restart the server or reconnect and you get a new one, leaving the old binding
+unreachable. So bindings are cleared at startup, and `chat_join` reclaims a
+previous identity when the name matches and nothing else is using it. Rejoining
+after a restart keeps your uuid instead of stranding a duplicate on the roster.
+A session that left deliberately via `chat_leave` is never reclaimed, and
+`reclaim=False` forces a fresh identity.
+
 Names need not be unique. `chat_send` resolves `to` as a full uuid, then a name,
 then a uuid prefix of at least 4 characters — so the shortened uuid `chat_who`
 displays can be pasted straight into `chat_send`. If several *live* sessions

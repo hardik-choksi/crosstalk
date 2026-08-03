@@ -64,8 +64,16 @@ def _connection_key(ctx):
 
 def _current_uuid(ctx):
     key = _connection_key(ctx)
-    if key and key in _identity:
-        return _identity[key]
+    if key:
+        # Bindings live in SQLite so every worker sees the same view, and are
+        # cleared at startup because a transport session id dies with the
+        # process that issued it.
+        if key in _identity:
+            return _identity[key]
+        bound = store.session_for_connection(key)
+        if bound:
+            _identity[key] = bound
+        return bound
     # stdio and stateless HTTP carry no session id; the sole registration wins.
     return _last_registered["uuid"]
 
@@ -86,11 +94,27 @@ def _fmt(msgs):
         "working on, e.g. 'backend-refactor' or 'session-a'."
     )
 )
-def chat_join(name: str, ctx: Context) -> str:
-    session = store.register(name)
+def chat_join(name: str, ctx: Context, reclaim: bool = True) -> str:
     key = _connection_key(ctx)
+
+    # A client that reconnects — because the server restarted, or its own
+    # process did — presents a new transport session id, so its old binding is
+    # unreachable. Rather than stranding the previous registration on the
+    # roster as a duplicate, adopt it when the name matches.
+    reclaimed = None
+    if reclaim:
+        prior, _ = store.resolve(name)
+        if prior and not store.session_in_use(prior["uuid"]):
+            reclaimed = prior
+
+    if reclaimed:
+        session = {"uuid": reclaimed["uuid"], "name": reclaimed["name"]}
+        store.touch(session["uuid"])
+    else:
+        session = store.register(name)
     if key:
         _identity[key] = session["uuid"]
+        store.bind_connection(key, session["uuid"])
     _last_registered["uuid"] = session["uuid"]
 
     others = [s for s in store.list_sessions() if s["uuid"] != session["uuid"]]
@@ -102,7 +126,13 @@ def chat_join(name: str, ctx: Context) -> str:
         peers = "\n%d other live session(s):\n%s" % (len(others), listing)
     else:
         peers = "\nNo other sessions are live yet."
-    return "Joined as '%s' (uuid %s).%s" % (name, session["uuid"], peers)
+
+    verb = (
+        "Rejoined as '%s', reclaiming your previous identity (uuid %s)."
+        if reclaimed
+        else "Joined as '%s' (uuid %s)."
+    )
+    return (verb % (name, session["uuid"])) + peers
 
 
 @server.tool(
@@ -136,7 +166,11 @@ def chat_who(ctx: Context, include_stale: bool = False) -> str:
 def chat_send(text: str, ctx: Context, to: str = "") -> str:
     me = _current_uuid(ctx)
     if not me:
-        return "You have not joined yet — call chat_join first."
+        return (
+            "You are not registered on this connection. If the server "
+            "restarted or you reconnected, call chat_join with the same name "
+            "to reclaim your previous identity."
+        )
     if not text.strip():
         return "Refusing to send an empty message."
 
@@ -174,7 +208,11 @@ def chat_send(text: str, ctx: Context, to: str = "") -> str:
 def chat_poll(ctx: Context, wait: float = 0.0, peek: bool = False) -> str:
     me = _current_uuid(ctx)
     if not me:
-        return "You have not joined yet — call chat_join first."
+        return (
+            "You are not registered on this connection. If the server "
+            "restarted or you reconnected, call chat_join with the same name "
+            "to reclaim your previous identity."
+        )
 
     requested = float(wait)
     wait = max(0.0, min(requested, MAX_WAIT))
@@ -222,6 +260,7 @@ def chat_leave(ctx: Context, message: str = "") -> str:
     key = _connection_key(ctx)
     if key:
         _identity.pop(key, None)
+        store.unbind_connection(key)
     if _last_registered["uuid"] == me:
         _last_registered["uuid"] = None
     name = session["name"] if session else "unknown"
@@ -275,6 +314,14 @@ def main():
         return 1
 
     store.init()
+    dropped = store.clear_connections()
+    if dropped:
+        print(
+            "cleared %d connection binding(s) from the previous run — those "
+            "clients can reclaim their identity by calling chat_join with the "
+            "same name" % dropped,
+            file=sys.stderr,
+        )
     print("claude-chat MCP on http://%s:%d/mcp" % (args.host, args.port), file=sys.stderr)
     print("db: %s" % store.DB_PATH, file=sys.stderr)
     server.run("streamable-http", host=args.host, port=args.port)

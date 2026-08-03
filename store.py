@@ -39,6 +39,16 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_seq ON messages(seq);
 CREATE INDEX IF NOT EXISTS idx_sessions_name ON sessions(name);
+
+-- Binds an MCP transport connection to a chat session, so identity survives a
+-- server restart. Without this the in-memory map is lost and every connected
+-- session is silently unregistered.
+CREATE TABLE IF NOT EXISTS connections (
+    connection_key TEXT PRIMARY KEY,
+    session_uuid   TEXT NOT NULL,
+    bound_at       REAL NOT NULL,
+    FOREIGN KEY (session_uuid) REFERENCES sessions(uuid) ON DELETE CASCADE
+);
 """
 
 # A session not seen for this long is considered gone.
@@ -282,10 +292,93 @@ def history(limit=50, with_session=None, path=None):
     ]
 
 
+def bind_connection(connection_key, session_uuid, path=None):
+    """Tie an MCP connection to a chat session, replacing any previous binding."""
+    conn = connect(path)
+    try:
+        conn.execute(
+            "INSERT INTO connections (connection_key, session_uuid, bound_at)"
+            " VALUES (?, ?, ?)"
+            " ON CONFLICT(connection_key) DO UPDATE SET"
+            "   session_uuid = excluded.session_uuid, bound_at = excluded.bound_at",
+            (connection_key, session_uuid, time.time()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def session_for_connection(connection_key, path=None):
+    """Chat uuid bound to this connection, or None.
+
+    Joins `sessions` so a binding whose session was removed (chat_leave,
+    chat_cleanup) resolves to nothing rather than a dangling uuid.
+    """
+    conn = connect(path)
+    try:
+        row = conn.execute(
+            "SELECT c.session_uuid FROM connections c"
+            " JOIN sessions s ON s.uuid = c.session_uuid"
+            " WHERE c.connection_key = ?",
+            (connection_key,),
+        ).fetchone()
+        return row["session_uuid"] if row else None
+    finally:
+        conn.close()
+
+
+def clear_connections(path=None):
+    """Drop every connection binding.
+
+    Called at server startup. A transport session id is meaningful only to the
+    process that issued it — after a restart the old ids are dead, and the
+    clients holding them must reconnect with new ones. Keeping the rows would
+    make abandoned sessions look occupied and block their owners from
+    reclaiming them.
+    """
+    conn = connect(path)
+    try:
+        cur = conn.execute("DELETE FROM connections")
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
+
+
+def session_in_use(session_uuid, path=None):
+    """True if a connection is currently bound to this session.
+
+    Guards reclaim: an identity another client is using must never be adopted,
+    or two clients would share one. Bindings are cleared at startup, so a row
+    here means a live connection in *this* process.
+    """
+    conn = connect(path)
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM connections WHERE session_uuid = ? LIMIT 1",
+            (session_uuid,),
+        ).fetchone()
+        return row is not None
+    finally:
+        conn.close()
+
+
+def unbind_connection(connection_key, path=None):
+    conn = connect(path)
+    try:
+        conn.execute(
+            "DELETE FROM connections WHERE connection_key = ?", (connection_key,)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def forget(session_uuid, path=None):
     """Remove one session from the roster. Its messages are kept."""
     conn = connect(path)
     try:
+        conn.execute("DELETE FROM connections WHERE session_uuid = ?", (session_uuid,))
         cur = conn.execute("DELETE FROM sessions WHERE uuid = ?", (session_uuid,))
         conn.commit()
         return cur.rowcount > 0
@@ -298,6 +391,11 @@ def prune(older_than=STALE_AFTER * 10, path=None):
     cutoff = time.time() - older_than
     conn = connect(path)
     try:
+        conn.execute(
+            "DELETE FROM connections WHERE session_uuid IN"
+            " (SELECT uuid FROM sessions WHERE last_seen < ?)",
+            (cutoff,),
+        )
         cur = conn.execute("DELETE FROM sessions WHERE last_seen < ?", (cutoff,))
         conn.commit()
         return cur.rowcount
