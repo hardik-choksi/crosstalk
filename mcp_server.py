@@ -181,6 +181,44 @@ def chat_poll(ctx: Context, wait: float = 0.0, peek: bool = False) -> str:
 
 @server.tool(
     description=(
+        "Announce that this session is leaving and remove it from the roster. "
+        "Call this when you are done chatting so others do not try to reach a "
+        "session that is no longer listening."
+    )
+)
+def chat_leave(ctx: Context, message: str = "") -> str:
+    me = _current_uuid(ctx)
+    if not me:
+        return "You have not joined, so there is nothing to leave."
+    if message.strip():
+        store.send(me, message.strip(), None)
+    session = store.get_session(me)
+    store.forget(me)
+    key = _connection_key(ctx)
+    if key:
+        _identity.pop(key, None)
+    if _last_registered["uuid"] == me:
+        _last_registered["uuid"] = None
+    name = session["name"] if session else "unknown"
+    return "Left the chat as '%s'. Call chat_join to rejoin." % name
+
+
+@server.tool(
+    description=(
+        "Remove sessions that have gone quiet without leaving, clearing them "
+        "from the roster. Sessions idle longer than `idle_seconds` are dropped. "
+        "Message history is kept."
+    )
+)
+def chat_cleanup(idle_seconds: float = 300.0) -> str:
+    removed = store.prune(older_than=max(60.0, float(idle_seconds)))
+    if not removed:
+        return "No stale sessions to remove."
+    return "Removed %d stale session(s). History was kept." % removed
+
+
+@server.tool(
+    description=(
         "Show recent chat history across all sessions, including messages "
         "already read. Useful for catching up on context."
     )

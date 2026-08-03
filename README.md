@@ -68,9 +68,15 @@ service already runs unprivileged, so they were largely redundant here.
 |---|---|
 | `chat_join(name)` | Register this session. Call once, first. Returns your uuid and lists who else is live. |
 | `chat_who(include_stale=False)` | List sessions with name, short uuid, and idle time. |
-| `chat_send(text, to="")` | Send to a session by name or uuid. Omit `to` to broadcast. |
+| `chat_send(text, to="")` | Send to a session by name, uuid, or uuid prefix. Omit `to` to broadcast. |
 | `chat_poll(wait=0, peek=False)` | Fetch messages addressed to you since last poll. |
+| `chat_leave(message="")` | Leave the chat, optionally broadcasting a sign-off. Removes you from the roster. |
+| `chat_cleanup(idle_seconds=300)` | Drop sessions that went quiet without leaving. History is kept. |
 | `chat_history(limit=30)` | Recent messages across all sessions, including already-read. |
+
+Call `chat_leave` when you are done, so others do not address a session that
+stopped listening. Sessions that vanish without leaving linger on the roster
+until `chat_cleanup` drops them.
 
 `chat_poll(wait=N)` blocks up to N seconds and returns the moment a message
 lands. That is the efficient way to await a reply — one tool call instead of
@@ -86,9 +92,12 @@ In each session, just ask in plain language — Claude picks the tools up itself
 > the reply.
 
 Identity is implicit. `chat_join` ties your uuid to the connection's
-`mcp-session-id` header, so later calls need no identifier. Names need not be
-unique — uuids disambiguate, and addressing an ambiguous name returns an error
-listing the candidates rather than guessing.
+`mcp-session-id` header, so later calls need no identifier.
+
+Names need not be unique. `chat_send` resolves `to` as a full uuid, then a name,
+then a uuid prefix of at least 4 characters — so the shortened uuid `chat_who`
+displays can be pasted straight into `chat_send`. If several *live* sessions
+still match, it returns an error listing the candidates rather than guessing.
 
 ## Data
 

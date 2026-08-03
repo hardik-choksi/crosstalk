@@ -124,29 +124,52 @@ def get_session(session_uuid, path=None):
         conn.close()
 
 
+def _pick(rows, target, kind):
+    """Choose one session from candidates, preferring live ones."""
+    if len(rows) == 1:
+        return _row_to_session(rows[0]), None
+    live = [r for r in rows if (time.time() - r["last_seen"]) < STALE_AFTER]
+    if len(live) == 1:
+        return _row_to_session(live[0]), None
+    if len(live) > 1:
+        ids = ", ".join(r["uuid"][:8] for r in live)
+        return None, (
+            "%d live sessions match %s %r (%s) — use a longer uuid prefix"
+            % (len(live), kind, target, ids)
+        )
+    # All stale: most recently seen wins, since rows are ordered by last_seen.
+    return _row_to_session(rows[0]), None
+
+
 def resolve(target, path=None):
-    """Resolve a uuid or a name to a session. Returns (session, error)."""
+    """Resolve a session by uuid, uuid prefix, or name. Returns (session, error).
+
+    A prefix is accepted because `chat_who` displays shortened uuids — matching
+    only full uuids would make the identifier shown on screen unusable.
+    """
     conn = connect(path)
     try:
         row = conn.execute("SELECT * FROM sessions WHERE uuid = ?", (target,)).fetchone()
         if row:
             return _row_to_session(row), None
+
+        # Names take precedence over uuid prefixes: a name is what a session
+        # deliberately called itself, so it should win a collision.
         rows = conn.execute(
             "SELECT * FROM sessions WHERE name = ? ORDER BY last_seen DESC", (target,)
         ).fetchall()
-        if not rows:
-            return None, "no session named or identified by %r" % target
-        if len(rows) > 1:
-            live = [r for r in rows if (time.time() - r["last_seen"]) < STALE_AFTER]
-            if len(live) > 1:
-                ids = ", ".join(r["uuid"][:8] for r in live)
-                return None, (
-                    "%d live sessions are named %r (%s) — address by uuid instead"
-                    % (len(live), target, ids)
-                )
-            if live:
-                return _row_to_session(live[0]), None
-        return _row_to_session(rows[0]), None
+        if rows:
+            return _pick(rows, target, "name")
+
+        if len(target) >= 4:
+            rows = conn.execute(
+                "SELECT * FROM sessions WHERE uuid LIKE ? ORDER BY last_seen DESC",
+                (target.replace("%", "").replace("_", "") + "%",),
+            ).fetchall()
+            if rows:
+                return _pick(rows, target, "uuid prefix")
+
+        return None, "no session named or identified by %r" % target
     finally:
         conn.close()
 
@@ -257,6 +280,17 @@ def history(limit=50, with_session=None, path=None):
         }
         for r in reversed(rows)
     ]
+
+
+def forget(session_uuid, path=None):
+    """Remove one session from the roster. Its messages are kept."""
+    conn = connect(path)
+    try:
+        cur = conn.execute("DELETE FROM sessions WHERE uuid = ?", (session_uuid,))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
 
 
 def prune(older_than=STALE_AFTER * 10, path=None):
