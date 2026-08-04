@@ -109,6 +109,10 @@ def chat_join(name: str, ctx: Context, reclaim: bool = True) -> str:
 
     if reclaimed:
         session = {"uuid": reclaimed["uuid"], "name": reclaimed["name"]}
+        # Drop the dead client's binding we are superseding. Without this the
+        # stale row lingers until the next restart, and every reconnect adds
+        # another for the same identity.
+        store.unbind_session(session["uuid"])
         store.touch(session["uuid"])
     else:
         session = store.register(name)

@@ -346,19 +346,51 @@ def clear_connections(path=None):
 
 
 def session_in_use(session_uuid, path=None):
-    """True if a connection is currently bound to this session.
+    """True if a *live* connection is bound to this session.
 
     Guards reclaim: an identity another client is using must never be adopted,
-    or two clients would share one. Bindings are cleared at startup, so a row
-    here means a live connection in *this* process.
+    or two clients would share one.
+
+    The binding alone is not enough to decide that. Nothing unbinds a client
+    that disappears without calling chat_leave -- a crash, a restarted Claude
+    session, a dropped transport -- and clear_connections() only runs at
+    startup, so under a long-lived server those rows outlive their clients
+    indefinitely. Treating them as occupied would strand the identity forever
+    and hand the returning owner a duplicate roster entry.
+
+    So the binding must be backed by a session that is still live. A client
+    that vanished stops polling, its last_seen ages past STALE_AFTER, and its
+    identity becomes reclaimable -- while a genuinely active client, which
+    polls or sends, stays protected.
     """
     conn = connect(path)
     try:
         row = conn.execute(
-            "SELECT 1 FROM connections WHERE session_uuid = ? LIMIT 1",
+            "SELECT s.last_seen FROM connections c"
+            " JOIN sessions s ON s.uuid = c.session_uuid"
+            " WHERE c.session_uuid = ? LIMIT 1",
             (session_uuid,),
         ).fetchone()
-        return row is not None
+        if row is None:
+            return False
+        return (time.time() - row["last_seen"]) < STALE_AFTER
+    finally:
+        conn.close()
+
+
+def unbind_session(session_uuid, path=None):
+    """Drop every binding pointing at a session, whatever key issued it.
+
+    Used when reclaiming: the returning client knows its identity but not the
+    dead connection key that still holds it, so it cannot unbind by key.
+    """
+    conn = connect(path)
+    try:
+        cur = conn.execute(
+            "DELETE FROM connections WHERE session_uuid = ?", (session_uuid,)
+        )
+        conn.commit()
+        return cur.rowcount
     finally:
         conn.close()
 
