@@ -188,10 +188,22 @@ def list_sessions(include_stale=False, path=None):
     now = time.time()
     conn = connect(path)
     try:
-        rows = conn.execute("SELECT * FROM sessions ORDER BY last_seen DESC").fetchall()
+        # `connected` is separate from `live`: a row survives a restart but its
+        # binding does not, so a session can look live while being unable to
+        # send until it rejoins. Callers that only check `live` get a false
+        # positive on reachability.
+        rows = conn.execute(
+            "SELECT s.*, (c.session_uuid IS NOT NULL) AS connected FROM sessions s"
+            " LEFT JOIN connections c ON c.session_uuid = s.uuid"
+            " ORDER BY s.last_seen DESC"
+        ).fetchall()
     finally:
         conn.close()
-    out = [_row_to_session(r, now) for r in rows]
+    out = []
+    for r in rows:
+        s = _row_to_session(r, now)
+        s["connected"] = bool(r["connected"])
+        out.append(s)
     return out if include_stale else [s for s in out if s["live"]]
 
 

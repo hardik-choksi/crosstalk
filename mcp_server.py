@@ -149,11 +149,25 @@ def chat_who(ctx: Context, include_stale: bool = False) -> str:
     for s in sessions:
         tag = " (you)" if s["uuid"] == me else ""
         state = "live" if s["live"] else "stale"
+        # A live row with no binding is a leftover, not a reachable session.
+        if s["live"] and not s.get("connected"):
+            state += ", disconnected"
         lines.append(
             "  - %s%s — uuid %s, %s, idle %ss"
             % (s["name"], tag, s["uuid"][:8], state, s["idle_seconds"])
         )
-    return "%d session(s):\n%s" % (len(sessions), "\n".join(lines))
+    out = "%d session(s):\n%s" % (len(sessions), "\n".join(lines))
+    if not me:
+        # The roster and this connection are separate state. A row survives a
+        # restart; the connection binding does not. Staying quiet here let a
+        # caller read its own row as "live", treat that as proof it could
+        # still talk, and only discover otherwise when the next send failed.
+        out += (
+            "\n\nNote: THIS connection is not registered, so the rows above "
+            "are only other sessions' state — a row of your own is a leftover "
+            "you can no longer send from. Call chat_join to register."
+        )
+    return out
 
 
 @server.tool(
