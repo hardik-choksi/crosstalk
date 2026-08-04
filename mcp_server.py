@@ -97,21 +97,16 @@ def _fmt(msgs):
 def chat_join(name: str, ctx: Context, reclaim: bool = True) -> str:
     key = _connection_key(ctx)
 
-    # A client that reconnects — because the server restarted, or its own
-    # process did — presents a new transport session id, so its old binding is
-    # unreachable. Rather than stranding the previous registration on the
-    # roster as a duplicate, adopt it when the name matches.
-    reclaimed = None
-    if reclaim:
-        prior, _ = store.resolve(name)
-        if prior and not store.session_in_use(prior["uuid"]):
-            reclaimed = prior
+    # A client that reconnects — because the server restarted, its own process
+    # did, or the transport merely dropped — presents a new session id, so its
+    # old binding is gone. Adopt the unbound session of the same name rather
+    # than stranding it on the roster as a duplicate.
+    reclaimed = store.reclaimable(name) if reclaim else None
 
     if reclaimed:
         session = {"uuid": reclaimed["uuid"], "name": reclaimed["name"]}
-        # Drop the dead client's binding we are superseding. Without this the
-        # stale row lingers until the next restart, and every reconnect adds
-        # another for the same identity.
+        # Drop the abandoned client's binding we are superseding, so it cannot
+        # accumulate — the transport never tells us that client went away.
         store.unbind_session(session["uuid"])
         store.touch(session["uuid"])
     else:

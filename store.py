@@ -345,44 +345,52 @@ def clear_connections(path=None):
         conn.close()
 
 
-def session_in_use(session_uuid, path=None):
-    """True if a *live* connection is bound to this session.
 
-    Guards reclaim: an identity another client is using must never be adopted,
-    or two clients would share one.
+def reclaimable(name, path=None):
+    """The session this name should resume, or None to register fresh.
 
-    The binding alone is not enough to decide that. Nothing unbinds a client
-    that disappears without calling chat_leave -- a crash, a restarted Claude
-    session, a dropped transport -- and clear_connections() only runs at
-    startup, so under a long-lived server those rows outlive their clients
-    indefinitely. Treating them as occupied would strand the identity forever
-    and hand the returning owner a duplicate roster entry.
+    Deliberately not resolve(): that is for addressing a *peer*, so it matches
+    uuid prefixes and refuses to choose when several live rows share a name.
+    Reclaim needs the opposite -- an exact name, and an answer even when
+    duplicates already exist, since refusing is what lets them pile up.
 
-    So the binding must be backed by a session that is still live. A client
-    that vanished stops polling, its last_seen ages past STALE_AFTER, and its
-    identity becomes reclaimable -- while a genuinely active client, which
-    polls or sends, stays protected.
+    A candidate is resumable when nothing is actively speaking for it. Two ways
+    that happens: no binding at all (cleared at startup), or a binding whose
+    client has stopped calling and gone stale. The transport gives no
+    disconnect signal -- a dropped client's row simply stays behind forever --
+    so staleness is the only evidence available that a binding is abandoned.
+
+    A session still within STALE_AFTER is therefore never taken: that is the
+    one case where a real client may still be on the other end. The cost is
+    that a client reconnecting faster than STALE_AFTER gets a fresh identity
+    rather than its old one, which is the safe direction to err -- a duplicate
+    on the roster is a cosmetic problem, two clients sharing one identity is a
+    correctness one.
+
+    Among several candidates the most recently seen wins, so a rejoin resumes
+    the newest abandoned identity rather than an ancient one.
     """
+    cutoff = time.time() - STALE_AFTER
     conn = connect(path)
     try:
-        row = conn.execute(
-            "SELECT s.last_seen FROM connections c"
-            " JOIN sessions s ON s.uuid = c.session_uuid"
-            " WHERE c.session_uuid = ? LIMIT 1",
-            (session_uuid,),
-        ).fetchone()
-        if row is None:
-            return False
-        return (time.time() - row["last_seen"]) < STALE_AFTER
+        rows = conn.execute(
+            "SELECT s.* FROM sessions s"
+            " LEFT JOIN connections c ON c.session_uuid = s.uuid"
+            " WHERE s.name = ? AND (c.session_uuid IS NULL OR s.last_seen < ?)"
+            " ORDER BY s.last_seen DESC LIMIT 1",
+            (name, cutoff),
+        ).fetchall()
+        return _row_to_session(rows[0]) if rows else None
     finally:
         conn.close()
+
 
 
 def unbind_session(session_uuid, path=None):
     """Drop every binding pointing at a session, whatever key issued it.
 
     Used when reclaiming: the returning client knows its identity but not the
-    dead connection key that still holds it, so it cannot unbind by key.
+    abandoned connection key that still holds it, so it cannot unbind by key.
     """
     conn = connect(path)
     try:
