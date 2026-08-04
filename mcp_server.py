@@ -313,11 +313,27 @@ def chat_history(limit: int = 30) -> str:
     msgs = store.history(limit=max(1, min(int(limit), 200)))
     if not msgs:
         return "(no messages yet)"
+    # Name every field the store already returns. The write path says
+    # "Sent #38 to session-a (36abe5f0)" while this printed "session-b ->
+    # direct" — the recipient uuid was in hand and thrown away, and the
+    # bare "-> direct" said a message was addressed without saying to whom.
+    # Dates matter because history spans days: a time-only stamp makes
+    # yesterday's 21:19 and today's indistinguishable.
+    names = {s["uuid"]: s["name"] for s in store.list_sessions(include_stale=True)}
     lines = []
     for m in msgs:
-        stamp = time.strftime("%H:%M:%S", time.localtime(m["ts"]))
-        target = " -> direct" if m["to_uuid"] else ""
-        lines.append("[%s] %s%s: %s" % (stamp, m["from_name"], target, m["text"]))
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(m["ts"]))
+        if m["to_uuid"]:
+            who = names.get(m["to_uuid"])
+            target = "%s (%s)" % (who, m["to_uuid"][:8]) if who else m["to_uuid"][:8]
+        else:
+            # "all" is real information; rendering a broadcast as nothing at
+            # all put the useful case in the silent slot.
+            target = "all"
+        lines.append(
+            "[%s] #%d %s (%s) -> %s: %s"
+            % (stamp, m["seq"], m["from_name"], m["from_uuid"][:8], target, m["text"])
+        )
     return "\n".join(lines)
 
 
