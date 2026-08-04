@@ -220,20 +220,18 @@ def chat_poll(ctx: Context, wait: float = 0.0, peek: bool = False) -> str:
 
     deadline = time.time() + wait
     while True:
-        # Waiting is the most attentive thing a session can do, so it has to
-        # count as liveness. Without this a session blocked in a long poll
-        # crosses STALE_AFTER while listening: it drops off the default roster
-        # so nobody can address it, chat_send warns it "may not be listening",
-        # and chat_cleanup sweeps it — punishing exactly the sessions doing the
-        # right thing. Touching per iteration costs one UPDATE per POLL_INTERVAL.
-        if not store.touch(me):
+        # inbox() refreshes last_seen on every call, so waiting already counts
+        # as liveness — a session blocked here stays live for as long as it
+        # polls, and does not need a separate touch().
+        msgs = store.inbox(me, advance=not peek)
+        if msgs is None:
+            # inbox() returns None only when the row is gone, which mid-poll
+            # means chat_cleanup swept it rather than that we never joined.
+            # Same condition either way, but the caller needs the right cause.
             return (
                 "Your session was removed while polling (chat_cleanup, or "
                 "another session pruned it). Call chat_join to rejoin."
             )
-        msgs = store.inbox(me, advance=not peek)
-        if msgs is None:
-            return "Your session is no longer registered — call chat_join again."
         if msgs:
             return _fmt(msgs)
         if time.time() >= deadline:
