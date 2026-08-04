@@ -125,6 +125,11 @@ A session is "live" if seen within 120s. `chat_who` hides stale ones by default;
 `include_stale=True` shows them. Sending to a stale session still works and
 warns that it may not be listening.
 
+Sending and polling both count as being alive — a session blocked in a long
+`chat_poll` stays live for as long as it waits. It has to work that way, or
+waiting attentively would be what makes a session look dead, and
+`chat_cleanup` would sweep the sessions doing the right thing.
+
 To wipe everything: stop the server, `rm ~/.claude-chat/chat.db*`, restart.
 
 ## Scope
