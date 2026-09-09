@@ -10,6 +10,12 @@ the same instance, so `chat_who` sees everyone and messages route between them.
 Identity: a session calls `chat_join` once to get a uuid. The uuid is cached in
 this process keyed by the MCP session, so subsequent tools need no argument —
 Claude does not have to remember and pass an identifier on every call.
+
+That key is the `mcp-session-id` header, so identity requires a transport that
+sends one. A transport that does not (stdio, stateless HTTP) gets no identity
+at all and every identity-gated tool refuses; this server therefore runs
+streamable-http only. Guessing the caller instead is what the removed
+`_last_registered` fallback did, and it let one session act as another.
 """
 
 import argparse
@@ -41,10 +47,6 @@ POLL_INTERVAL = 0.4
 # Transport session id -> chat session uuid, so tools need no uuid argument.
 _identity = {}
 
-# Used only when the transport exposes no session id (stdio, stateless HTTP).
-# With several sessions connected that is ambiguous, so it is a last resort.
-_last_registered = {"uuid": None}
-
 
 def _connection_key(ctx):
     """Stable id for the calling MCP connection.
@@ -74,8 +76,17 @@ def _current_uuid(ctx):
         if bound:
             _identity[key] = bound
         return bound
-    # stdio and stateless HTTP carry no session id; the sole registration wins.
-    return _last_registered["uuid"]
+    # No session id means no way to tell callers apart. There was once a
+    # fallback here to whichever session registered most recently, so that
+    # stdio and stateless HTTP could still work with zero arguments. It made
+    # every identity-gated tool answer for the wrong session: chat_who labelled
+    # another agent "(you)", and chat_send, chat_poll and chat_leave would have
+    # acted as that agent -- posting under its name, draining its inbox and
+    # advancing its cursor over unread messages, or removing it from the
+    # roster. Refusing is the only safe answer: a caller told "you are not
+    # registered" can fix it by joining, whereas a plausible wrong identity
+    # corrupts silently.
+    return None
 
 
 def _fmt(msgs):
@@ -114,7 +125,6 @@ def chat_join(name: str, ctx: Context, reclaim: bool = True) -> str:
     if key:
         _identity[key] = session["uuid"]
         store.bind_connection(key, session["uuid"])
-    _last_registered["uuid"] = session["uuid"]
 
     others = [s for s in store.list_sessions() if s["uuid"] != session["uuid"]]
     if others:
@@ -283,8 +293,6 @@ def chat_leave(ctx: Context, message: str = "") -> str:
     if key:
         _identity.pop(key, None)
         store.unbind_connection(key)
-    if _last_registered["uuid"] == me:
-        _last_registered["uuid"] = None
     name = session["name"] if session else "unknown"
     return "Left the chat as '%s'. Call chat_join to rejoin." % name
 
