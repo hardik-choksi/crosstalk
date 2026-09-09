@@ -107,6 +107,27 @@ def _fmt(msgs):
 )
 def chat_join(name: str, ctx: Context, reclaim: bool = True) -> str:
     key = _connection_key(ctx)
+    if not key:
+        # Without a key there is nothing to bind an identity to, so joining
+        # would register a session no call could ever use -- and the caller
+        # would be told it succeeded. Refuse before touching the roster:
+        # registering anyway leaves a row nothing can send from, which
+        # reclaimable() may then hand to a later caller of the same name.
+        #
+        # Deliberately does not say "call chat_join", the way the other tools
+        # do. That advice is right when a binding was merely lost, and wrong
+        # here -- this IS chat_join, and repeating it fails identically. Only
+        # the client can fix this, by reconnecting.
+        return (
+            "Cannot join: this MCP connection carries no session id, so there "
+            "is nothing to attach an identity to. Every chat tool would refuse "
+            "afterwards, and calling chat_join again will not help.\n"
+            "This usually means the connection outlived the server it was "
+            "opened against (a restart) and is reusing a dead session id. "
+            "Reconnect the claude-chat MCP server, or restart this session, "
+            "then join again. Nothing was added to the roster, and any "
+            "existing identity of yours is untouched and still reclaimable."
+        )
 
     # A client that reconnects — because the server restarted, its own process
     # did, or the transport merely dropped — presents a new session id, so its
@@ -122,9 +143,8 @@ def chat_join(name: str, ctx: Context, reclaim: bool = True) -> str:
         store.touch(session["uuid"])
     else:
         session = store.register(name)
-    if key:
-        _identity[key] = session["uuid"]
-        store.bind_connection(key, session["uuid"])
+    _identity[key] = session["uuid"]
+    store.bind_connection(key, session["uuid"])
 
     others = [s for s in store.list_sessions() if s["uuid"] != session["uuid"]]
     if others:
