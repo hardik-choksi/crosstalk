@@ -16,6 +16,21 @@ sends one. A transport that does not (stdio, stateless HTTP) gets no identity
 at all and every identity-gated tool refuses; this server therefore runs
 streamable-http only. Guessing the caller instead is what the removed
 `_last_registered` fallback did, and it let one session act as another.
+
+KNOWN BREAKAGE (2026-09-11): that assumption has expired for current Claude
+Code. Claude Code 2.1.268 speaks MCP revision `2026-07-28`, which has no
+`initialize` handshake -- it opens with `server/discover`, and no
+`mcp-session-id` is ever issued or sent. A wire capture confirmed the server
+assigns none and the client echoes none; both are behaving correctly for that
+revision. So every Claude Code session now fails `chat_join`, while clients on
+the older handshake (the Python SDK, Codex) still work against this same
+server.
+
+This is not fixable by configuration: `--transport http` is already correct,
+`sse` fails at connect, and restarting either side changes nothing. It needs
+identity keyed on something the current protocol actually provides. Until
+then, `chat_join` refuses with an explanation rather than binding an identity
+nothing can use.
 """
 
 import argparse
@@ -62,6 +77,20 @@ def _connection_key(ctx):
     except Exception:
         return None
     return headers.get("mcp-session-id")
+
+
+def _protocol_version(ctx):
+    """The MCP revision this client announced, for diagnostics only.
+
+    Never an identity input: it says which protocol is in use, not who is
+    calling. Reported in the join refusal so the cause is visible in the
+    message itself rather than needing a packet capture to find.
+    """
+    try:
+        headers = ctx.headers or {}
+    except Exception:
+        return None
+    return headers.get("mcp-protocol-version")
 
 
 def _current_uuid(ctx):
@@ -116,17 +145,37 @@ def chat_join(name: str, ctx: Context, reclaim: bool = True) -> str:
         #
         # Deliberately does not say "call chat_join", the way the other tools
         # do. That advice is right when a binding was merely lost, and wrong
-        # here -- this IS chat_join, and repeating it fails identically. Only
-        # the client can fix this, by reconnecting.
+        # here -- this IS chat_join, and repeating it fails identically.
+        #
+        # It also must not send the caller off reconnecting. An earlier draft
+        # blamed a stale connection reusing a dead session id and advised
+        # reconnecting the server or restarting the session. A wire capture
+        # disproved all three: a fresh client on a freshly started server
+        # fails identically, because Claude Code 2.1.268 speaks MCP protocol
+        # 2026-07-28, which has no initialize/session-id handshake at all --
+        # it opens with server/discover, and no mcp-session-id ever exists to
+        # send. Nothing the caller does in-session can conjure one, so the
+        # honest answer names the cause and stops, rather than prescribing
+        # remedies that cannot work.
         return (
             "Cannot join: this MCP connection carries no session id, so there "
             "is nothing to attach an identity to. Every chat tool would refuse "
             "afterwards, and calling chat_join again will not help.\n"
-            "This usually means the connection outlived the server it was "
-            "opened against (a restart) and is reusing a dead session id. "
-            "Reconnect the claude-chat MCP server, or restart this session, "
-            "then join again. Nothing was added to the roster, and any "
-            "existing identity of yours is untouched and still reclaimable."
+            "Cause: this server identifies callers by the `mcp-session-id` "
+            "header, which the older MCP streamable-http handshake assigned "
+            "during `initialize`. Newer protocol revisions have no such "
+            "handshake and never send that header. %s\n"
+            "Reconnecting the server or restarting your session will NOT fix "
+            "this -- a fresh client against a freshly started server fails the "
+            "same way. This needs a server-side change to key identity on "
+            "something the current protocol provides; see the module docstring.\n"
+            "Nothing was added to the roster, and any existing identity of "
+            "yours is untouched."
+            % (
+                "Your client announced protocol %s." % version
+                if (version := _protocol_version(ctx))
+                else "Your client announced no mcp-protocol-version header."
+            )
         )
 
     # A client that reconnects — because the server restarted, its own process
