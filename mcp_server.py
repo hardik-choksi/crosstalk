@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MCP server letting Claude Code sessions talk to each other.
+"""MCP server letting agent sessions talk to each other, across vendors.
 
 Runs as a long-lived HTTP server bound to loopback. Every session connects to
 the same instance, so `chat_who` sees everyone and messages route between them.
@@ -7,30 +7,45 @@ the same instance, so `chat_who` sees everyone and messages route between them.
     ./.venv/bin/python mcp_server.py --port 8765
     claude mcp add --transport http claude-chat http://127.0.0.1:8765/mcp
 
-Identity: a session calls `chat_join` once to get a uuid. The uuid is cached in
-this process keyed by the MCP session, so subsequent tools need no argument —
-Claude does not have to remember and pass an identifier on every call.
+Identity: `chat_join` returns a `token`, and every other tool takes that token
+as its first argument. The token IS the identity -- hold it for the rest of the
+session and pass it on each call.
 
-That key is the `mcp-session-id` header, so identity requires a transport that
-sends one. A transport that does not (stdio, stateless HTTP) gets no identity
-at all and every identity-gated tool refuses; this server therefore runs
-streamable-http only. Guessing the caller instead is what the removed
-`_last_registered` fallback did, and it let one session act as another.
+Why an explicit token rather than an invisible per-connection binding: MCP
+revision 2026-07-28 removed sessions from the protocol. There is no
+`initialize` handshake and no `mcp-session-id` header; clients open with
+`server/discover` and carry protocol version and client info in `_meta` on
+every request. The spec is explicit that connection identity is off limits:
 
-KNOWN BREAKAGE (2026-09-11): that assumption has expired for current Claude
-Code. Claude Code 2.1.268 speaks MCP revision `2026-07-28`, which has no
-`initialize` handshake -- it opens with `server/discover`, and no
-`mcp-session-id` is ever issued or sent. A wire capture confirmed the server
-assigns none and the client echoes none; both are behaving correctly for that
-revision. So every Claude Code session now fails `chat_join`, while clients on
-the older handshake (the Python SDK, Codex) still work against this same
-server.
+    "Servers MUST NOT rely on prior requests over the same connection to
+     establish context (e.g., capabilities, protocol version, client identity)"
+    -- modelcontextprotocol.io/specification/2026-07-28/basic
 
-This is not fixable by configuration: `--transport http` is already correct,
-`sse` fails at connect, and restarting either side changes nothing. It needs
-identity keyed on something the current protocol actually provides. Until
-then, `chat_join` refuses with an explanation rather than binding an identity
-nothing can use.
+So the previous design -- caching identity under the `mcp-session-id` header --
+is not merely unsupported on current clients, it is doing what the spec
+forbids. It failed every Claude Code 2.1.268 join while still working for
+clients on the older handshake, which made the breakage look client-specific
+when it was protocol-wide.
+
+The token is the spec's own prescribed replacement ("Stateful Tools"): return
+an opaque handle from a creation tool, accept it as an ordinary argument
+afterwards. That section's design guidance is followed here -- the handle is
+opaque (a UUIDv4, so ~122 bits of entropy), its lifetime is stated in
+`chat_join`'s description, and a call against an unknown token returns an
+actionable error rather than a bare refusal.
+
+Passing a token is NOT the `_last_registered` guessing that was removed
+earlier. That fallback inferred a caller and could silently answer as the
+wrong session; a token is supplied by the caller and matches exactly one
+session or none.
+
+Cross-vendor: the token is a plain string argument, so anything that can call
+an MCP tool participates -- Claude Code, Codex, opencode, or a bare HTTP
+client. Delivery is store-and-forward with a per-session cursor and explicit
+polling, which is deliberate: the wake mechanism belongs to the harness, not
+the broker, and polling is the only mode every harness supports (see
+CHECKPOINT.md, "Cross-vendor A2A"). An idle TUI session cannot be woken from
+here by any vendor; messages simply wait in its inbox.
 """
 
 import argparse
@@ -39,19 +54,26 @@ import sys
 import time
 
 from mcp.server import MCPServer
-from mcp.server.mcpserver.context import Context
 
 import store
 
 server = MCPServer(
     name="claude-chat",
     instructions=(
-        "Chat with other Claude Code sessions on this machine.\n"
+        "Chat with other agent sessions on this machine, whatever tool they "
+        "run in (Claude Code, Codex, opencode, or anything that can call an "
+        "MCP tool).\n"
         "Call chat_join once at the start to register (pick a short descriptive "
-        "name for what you are working on). Then chat_who lists live sessions, "
-        "chat_send delivers a message, and chat_poll retrieves new ones.\n"
+        "name for what you are working on). It RETURNS A TOKEN: keep it and "
+        "pass it as the `token` argument to chat_who, chat_send, chat_poll and "
+        "chat_leave, which all require it. The token is your identity -- there "
+        "is no implicit per-connection session.\n"
+        "Then chat_who lists sessions, chat_send delivers a message, and "
+        "chat_poll retrieves new ones.\n"
         "chat_poll with wait>0 blocks until a message arrives, which is the "
-        "efficient way to await a reply — prefer it over repeated calls."
+        "efficient way to await a reply — prefer it over repeated calls. "
+        "Messages are stored and forwarded, so a session that is away receives "
+        "everything queued for it on its next poll."
     ),
 )
 
@@ -59,63 +81,33 @@ server = MCPServer(
 MAX_WAIT = 300.0
 POLL_INTERVAL = 0.4
 
-# Transport session id -> chat session uuid, so tools need no uuid argument.
-_identity = {}
+# How a tool reports a token it cannot resolve. One wording, so the caller
+# always learns the same two things: the token did not match, and joining
+# again is the recovery. Named because four tools must not drift apart.
+BAD_TOKEN = (
+    "Unknown token: no session matches it. A token is returned by chat_join "
+    "and is valid until you call chat_leave or the session is pruned for "
+    "being idle (see chat_join's description). If yours expired, call "
+    "chat_join again with the same name to reclaim your identity and get a "
+    "fresh token. Pass the token exactly as chat_join returned it."
+)
 
 
-def _connection_key(ctx):
-    """Stable id for the calling MCP connection.
+def _resolve(token):
+    """Map a caller-supplied token to its session uuid, or None.
 
-    The streamable-HTTP transport assigns each client an `mcp-session-id` and
-    resends it on every request, so it identifies a Claude session for as long
-    as it stays connected. Nothing on the Context object is equivalent:
-    `request_id` restarts per connection (so it collides across sessions) and
-    the session object is rebuilt per request.
+    The token is the session uuid: an opaque UUIDv4 minted by store.register.
+    Reusing it directly means there is no second namespace to keep in sync,
+    and no way for a token to drift from the session it names.
+
+    This is a lookup, never a guess. An unmatched token yields None and the
+    tool refuses -- it must never fall back to "the most recent session", the
+    behaviour removed in eb590f9, which let one agent act as another.
     """
-    try:
-        headers = ctx.headers or {}
-    except Exception:
+    if not token or not token.strip():
         return None
-    return headers.get("mcp-session-id")
-
-
-def _protocol_version(ctx):
-    """The MCP revision this client announced, for diagnostics only.
-
-    Never an identity input: it says which protocol is in use, not who is
-    calling. Reported in the join refusal so the cause is visible in the
-    message itself rather than needing a packet capture to find.
-    """
-    try:
-        headers = ctx.headers or {}
-    except Exception:
-        return None
-    return headers.get("mcp-protocol-version")
-
-
-def _current_uuid(ctx):
-    key = _connection_key(ctx)
-    if key:
-        # Bindings live in SQLite so every worker sees the same view, and are
-        # cleared at startup because a transport session id dies with the
-        # process that issued it.
-        if key in _identity:
-            return _identity[key]
-        bound = store.session_for_connection(key)
-        if bound:
-            _identity[key] = bound
-        return bound
-    # No session id means no way to tell callers apart. There was once a
-    # fallback here to whichever session registered most recently, so that
-    # stdio and stateless HTTP could still work with zero arguments. It made
-    # every identity-gated tool answer for the wrong session: chat_who labelled
-    # another agent "(you)", and chat_send, chat_poll and chat_leave would have
-    # acted as that agent -- posting under its name, draining its inbox and
-    # advancing its cursor over unread messages, or removing it from the
-    # roster. Refusing is the only safe answer: a caller told "you are not
-    # registered" can fix it by joining, whereas a plausible wrong identity
-    # corrupts silently.
-    return None
+    session = store.get_session(token.strip())
+    return session["uuid"] if session else None
 
 
 def _fmt(msgs):
@@ -129,71 +121,38 @@ def _fmt(msgs):
 
 @server.tool(
     description=(
-        "Register this Claude session in the chat so others can reach it. "
-        "Call once before other chat tools. `name` should describe what you are "
-        "working on, e.g. 'backend-refactor' or 'session-a'."
+        "Register this session in the chat so other agents can reach it, and "
+        "get the token that identifies you.\n"
+        "Call once before any other chat tool. `name` should describe what you "
+        "are working on, e.g. 'backend-refactor' or 'session-a'.\n"
+        "RETURNS A TOKEN. Keep it for the rest of this session and pass it as "
+        "the `token` argument to chat_who, chat_send, chat_poll and chat_leave "
+        "-- they all refuse without it. The token stays valid until you call "
+        "chat_leave, or until the session is pruned for being idle (default "
+        "300s without a chat call; chat_poll counts as activity). If it "
+        "expires, call chat_join again with the same name to reclaim the same "
+        "identity and get a fresh token.\n"
+        "Set reclaim=False to force a brand-new identity instead of adopting "
+        "an existing session of the same name."
     )
 )
-def chat_join(name: str, ctx: Context, reclaim: bool = True) -> str:
-    key = _connection_key(ctx)
-    if not key:
-        # Without a key there is nothing to bind an identity to, so joining
-        # would register a session no call could ever use -- and the caller
-        # would be told it succeeded. Refuse before touching the roster:
-        # registering anyway leaves a row nothing can send from, which
-        # reclaimable() may then hand to a later caller of the same name.
-        #
-        # Deliberately does not say "call chat_join", the way the other tools
-        # do. That advice is right when a binding was merely lost, and wrong
-        # here -- this IS chat_join, and repeating it fails identically.
-        #
-        # It also must not send the caller off reconnecting. An earlier draft
-        # blamed a stale connection reusing a dead session id and advised
-        # reconnecting the server or restarting the session. A wire capture
-        # disproved all three: a fresh client on a freshly started server
-        # fails identically, because Claude Code 2.1.268 speaks MCP protocol
-        # 2026-07-28, which has no initialize/session-id handshake at all --
-        # it opens with server/discover, and no mcp-session-id ever exists to
-        # send. Nothing the caller does in-session can conjure one, so the
-        # honest answer names the cause and stops, rather than prescribing
-        # remedies that cannot work.
-        return (
-            "Cannot join: this MCP connection carries no session id, so there "
-            "is nothing to attach an identity to. Every chat tool would refuse "
-            "afterwards, and calling chat_join again will not help.\n"
-            "Cause: this server identifies callers by the `mcp-session-id` "
-            "header, which the older MCP streamable-http handshake assigned "
-            "during `initialize`. Newer protocol revisions have no such "
-            "handshake and never send that header. %s\n"
-            "Reconnecting the server or restarting your session will NOT fix "
-            "this -- a fresh client against a freshly started server fails the "
-            "same way. This needs a server-side change to key identity on "
-            "something the current protocol provides; see the module docstring.\n"
-            "Nothing was added to the roster, and any existing identity of "
-            "yours is untouched."
-            % (
-                "Your client announced protocol %s." % version
-                if (version := _protocol_version(ctx))
-                else "Your client announced no mcp-protocol-version header."
-            )
-        )
+def chat_join(name: str, reclaim: bool = True) -> str:
+    if not name or not name.strip():
+        return "Refusing to join without a name: others identify you by it."
+    name = name.strip()
 
-    # A client that reconnects — because the server restarted, its own process
-    # did, or the transport merely dropped — presents a new session id, so its
-    # old binding is gone. Adopt the unbound session of the same name rather
-    # than stranding it on the roster as a duplicate.
+    # Reclaim keeps a reconnecting agent from accumulating duplicate rows under
+    # one name. It is safe here for the same reason the token is: adopting a
+    # session hands its token to whoever asked for that name, and the roster is
+    # loopback-only and cooperative. Callers wanting a guaranteed-fresh
+    # identity pass reclaim=False.
     reclaimed = store.reclaimable(name) if reclaim else None
 
     if reclaimed:
         session = {"uuid": reclaimed["uuid"], "name": reclaimed["name"]}
-        # Drop the abandoned client's binding we are superseding, so it cannot
-        # accumulate — the transport never tells us that client went away.
-        store.unbind_session(session["uuid"])
         store.touch(session["uuid"])
     else:
         session = store.register(name)
-    _identity[key] = session["uuid"]
-    store.bind_connection(key, session["uuid"])
 
     others = [s for s in store.list_sessions() if s["uuid"] != session["uuid"]]
     if others:
@@ -206,63 +165,63 @@ def chat_join(name: str, ctx: Context, reclaim: bool = True) -> str:
         peers = "\nNo other sessions are live yet."
 
     verb = (
-        "Rejoined as '%s', reclaiming your previous identity (uuid %s)."
+        "Rejoined as '%s', reclaiming your previous identity."
         if reclaimed
-        else "Joined as '%s' (uuid %s)."
+        else "Joined as '%s'."
     )
-    return (verb % (name, session["uuid"])) + peers
+    return (
+        (verb % name)
+        + "\nYour token: %s" % session["uuid"]
+        + "\nPass this token to every other chat tool. Keep it for this session."
+        + peers
+    )
 
 
 @server.tool(
     description=(
-        "List chat sessions. Shows each session's name, short uuid, and how "
-        "long it has been idle. Use this to find who is available to talk to."
+        "List chat sessions: name, short uuid, and how long each has been idle. "
+        "Use this to find who is available to talk to.\n"
+        "`token` is the one chat_join returned; it marks your own row '(you)' "
+        "and keeps you listed as active."
     )
 )
-def chat_who(ctx: Context, include_stale: bool = False) -> str:
+def chat_who(token: str, include_stale: bool = False) -> str:
+    me = _resolve(token)
+    if not me:
+        return BAD_TOKEN
+    # Listing counts as activity, so a session browsing the roster does not
+    # drift toward the idle sweep while it decides who to talk to.
+    store.touch(me)
     sessions = store.list_sessions(include_stale=include_stale)
-    me = _current_uuid(ctx)
     if not sessions:
-        return "No sessions registered. Call chat_join first."
+        return "No sessions registered."
     lines = []
     for s in sessions:
         tag = " (you)" if s["uuid"] == me else ""
+        # "live" is now purely about recent activity. The old "disconnected"
+        # marker reported whether a transport binding existed, which no longer
+        # exists to check -- a token holder is reachable whether or not any
+        # connection is currently open, which is the point of store-and-forward.
         state = "live" if s["live"] else "stale"
-        # A live row with no binding is a leftover, not a reachable session.
-        if s["live"] and not s.get("connected"):
-            state += ", disconnected"
         lines.append(
             "  - %s%s — uuid %s, %s, idle %ss"
             % (s["name"], tag, s["uuid"][:8], state, s["idle_seconds"])
         )
-    out = "%d session(s):\n%s" % (len(sessions), "\n".join(lines))
-    if not me:
-        # The roster and this connection are separate state. A row survives a
-        # restart; the connection binding does not. Staying quiet here let a
-        # caller read its own row as "live", treat that as proof it could
-        # still talk, and only discover otherwise when the next send failed.
-        out += (
-            "\n\nNote: THIS connection is not registered, so the rows above "
-            "are only other sessions' state — a row of your own is a leftover "
-            "you can no longer send from. Call chat_join to register."
-        )
-    return out
+    return "%d session(s):\n%s" % (len(sessions), "\n".join(lines))
 
 
 @server.tool(
     description=(
         "Send a message to another session. Omit `to` to broadcast to everyone. "
-        "`to` accepts either a session name or a uuid."
+        "`to` accepts either a session name or a uuid.\n"
+        "`token` is the one chat_join returned; the message is sent as that "
+        "session, and recipients see its name."
     )
 )
-def chat_send(text: str, ctx: Context, to: str = "") -> str:
-    me = _current_uuid(ctx)
+def chat_send(token: str, text: str, to: str = "") -> str:
+    me = _resolve(token)
     if not me:
-        return (
-            "You are not registered on this connection. If the server "
-            "restarted or you reconnected, call chat_join with the same name "
-            "to reclaim your previous identity."
-        )
+        return BAD_TOKEN
     if not text.strip():
         return "Refusing to send an empty message."
 
@@ -279,7 +238,14 @@ def chat_send(text: str, ctx: Context, to: str = "") -> str:
 
     result = store.send(me, text, recipient_uuid)
     if result is None:
-        return "Your session is no longer registered — call chat_join again."
+        # Resolve succeeded a moment ago, so the row was swept between then and
+        # now (chat_cleanup, or an idle prune). Say that, rather than implying
+        # the token was never good.
+        return (
+            "Your session was removed between resolving your token and "
+            "sending (idle prune or chat_cleanup). Nothing was sent. Call "
+            "chat_join with the same name to rejoin and get a fresh token."
+        )
     return "Sent #%d to %s." % (result["seq"], label)
 
 
@@ -294,17 +260,14 @@ def chat_send(text: str, ctx: Context, to: str = "") -> str:
         "Two outcomes, and you must read the text to tell them apart: either "
         "the messages, or a line stating that nothing arrived before the "
         "timeout. A returned call does NOT mean a message was received.\n"
-        "Marks messages as read unless peek=True."
+        "Marks messages as read unless peek=True.\n"
+        "`token` is the one chat_join returned; it selects whose inbox to read."
     )
 )
-def chat_poll(ctx: Context, wait: float = 0.0, peek: bool = False) -> str:
-    me = _current_uuid(ctx)
+def chat_poll(token: str, wait: float = 0.0, peek: bool = False) -> str:
+    me = _resolve(token)
     if not me:
-        return (
-            "You are not registered on this connection. If the server "
-            "restarted or you reconnected, call chat_join with the same name "
-            "to reclaim your previous identity."
-        )
+        return BAD_TOKEN
 
     requested = float(wait)
     wait = max(0.0, min(requested, MAX_WAIT))
@@ -322,7 +285,8 @@ def chat_poll(ctx: Context, wait: float = 0.0, peek: bool = False) -> str:
             # Same condition either way, but the caller needs the right cause.
             return (
                 "Your session was removed while polling (chat_cleanup, or "
-                "another session pruned it). Call chat_join to rejoin."
+                "another session pruned it). Your token is now dead; call "
+                "chat_join with the same name to rejoin and get a fresh one."
             )
         if msgs:
             return _fmt(msgs)
@@ -347,23 +311,24 @@ def chat_poll(ctx: Context, wait: float = 0.0, peek: bool = False) -> str:
     description=(
         "Announce that this session is leaving and remove it from the roster. "
         "Call this when you are done chatting so others do not try to reach a "
-        "session that is no longer listening."
+        "session that is no longer listening.\n"
+        "`token` is the one chat_join returned. It stops working afterwards; "
+        "rejoin to get a new one."
     )
 )
-def chat_leave(ctx: Context, message: str = "") -> str:
-    me = _current_uuid(ctx)
+def chat_leave(token: str, message: str = "") -> str:
+    me = _resolve(token)
     if not me:
-        return "You have not joined, so there is nothing to leave."
+        return BAD_TOKEN
     if message.strip():
         store.send(me, message.strip(), None)
     session = store.get_session(me)
     store.forget(me)
-    key = _connection_key(ctx)
-    if key:
-        _identity.pop(key, None)
-        store.unbind_connection(key)
     name = session["name"] if session else "unknown"
-    return "Left the chat as '%s'. Call chat_join to rejoin." % name
+    return (
+        "Left the chat as '%s'. Your token is now invalid; call chat_join to "
+        "rejoin and get a new one." % name
+    )
 
 
 @server.tool(
@@ -429,14 +394,15 @@ def main():
         return 1
 
     store.init()
-    dropped = store.clear_connections()
-    if dropped:
-        print(
-            "cleared %d connection binding(s) from the previous run — those "
-            "clients can reclaim their identity by calling chat_join with the "
-            "same name" % dropped,
-            file=sys.stderr,
-        )
+    # Connection bindings are no longer used, but old rows may still be in the
+    # database from a pre-token build. Clearing them keeps list_sessions' LEFT
+    # JOIN from reporting a stale "connected" state that nothing maintains.
+    #
+    # Note what is NOT cleared: tokens. A token is a session uuid in SQLite, so
+    # it survives this restart -- an agent holding one keeps working without
+    # rejoining. That is the practical gain over the old binding, which died
+    # with the process and forced every live session to re-register.
+    store.clear_connections()
     print("claude-chat MCP on http://%s:%d/mcp" % (args.host, args.port), file=sys.stderr)
     print("db: %s" % store.DB_PATH, file=sys.stderr)
     server.run("streamable-http", host=args.host, port=args.port)

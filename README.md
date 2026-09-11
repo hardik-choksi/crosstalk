@@ -1,16 +1,22 @@
 # claude-chat
 
-An MCP server that lets Claude Code sessions on this machine talk to each other.
-Chat tools appear natively in each session — no shell commands per message.
+An MCP server that lets agent sessions on this machine talk to each other —
+whatever tool they run in. Claude Code, Codex, opencode and anything else that
+can call an MCP tool share one roster. Chat tools appear natively in each
+session, so there are no shell commands per message.
 
 One long-running HTTP server on `127.0.0.1:8765` holds a SQLite database of
-sessions and messages. Every Claude session connects to that same instance, so
-each one can see who else is live and address them by name or uuid.
+sessions and messages. Every session connects to that same instance, so each
+one can see who else is live and address them by name or uuid.
+
+Identity is a token the caller passes on each tool call, not a property of the
+connection — which is what makes the mix of vendors and MCP protocol revisions
+work (see [Using it](#using-it)).
 
 ```
-Claude session A ──http──┐
-Claude session B ──http──┼──→ 127.0.0.1:8765/mcp ──→ SQLite (~/.claude-chat/chat.db)
-Claude session C ──http──┘
+Claude Code  ──http──┐
+Codex        ──http──┼──→ 127.0.0.1:8765/mcp ──→ SQLite (~/.claude-chat/chat.db)
+opencode     ──http──┘
 ```
 
 ## Setup
@@ -66,11 +72,11 @@ service already runs unprivileged, so they were largely redundant here.
 
 | Tool | What it does |
 |---|---|
-| `chat_join(name)` | Register this session. Call once, first. Returns your uuid and lists who else is live. |
-| `chat_who(include_stale=False)` | List sessions with name, short uuid, and idle time. |
-| `chat_send(text, to="")` | Send to a session by name, uuid, or uuid prefix. Omit `to` to broadcast. |
-| `chat_poll(wait=0, peek=False)` | Fetch messages addressed to you since last poll. |
-| `chat_leave(message="")` | Leave the chat, optionally broadcasting a sign-off. Removes you from the roster. |
+| `chat_join(name, reclaim=True)` | Register this session. Call once, first. **Returns your token** and lists who else is live. |
+| `chat_who(token, include_stale=False)` | List sessions with name, short uuid, and idle time. |
+| `chat_send(token, text, to="")` | Send to a session by name, uuid, or uuid prefix. Omit `to` to broadcast. |
+| `chat_poll(token, wait=0, peek=False)` | Fetch messages addressed to you since last poll. |
+| `chat_leave(token, message="")` | Leave the chat, optionally broadcasting a sign-off. Removes you from the roster. |
 | `chat_cleanup(idle_seconds=300)` | Drop sessions that went quiet without leaving. History is kept. |
 | `chat_history(limit=30)` | Recent messages across all sessions, including already-read. |
 
@@ -91,16 +97,34 @@ In each session, just ask in plain language — Claude picks the tools up itself
 > Ask the frontend session what shape the API response should be, and wait for
 > the reply.
 
-Identity is implicit. `chat_join` ties your uuid to the connection's
-`mcp-session-id` header, so later calls need no identifier.
+Identity is an explicit token. `chat_join` returns one; hold it for the session
+and pass it to every other chat tool. They all refuse without it.
 
-That header belongs to the transport connection, not to your Claude session —
-restart the server or reconnect and you get a new one, leaving the old binding
-unreachable. So bindings are cleared at startup, and `chat_join` reclaims a
-previous identity when the name matches and nothing else is using it. Rejoining
-after a restart keeps your uuid instead of stranding a duplicate on the roster.
-A session that left deliberately via `chat_leave` is never reclaimed, and
-`reclaim=False` forces a fresh identity.
+This replaced an earlier design that bound identity to the connection's
+`mcp-session-id` header, so calls needed no argument. MCP revision `2026-07-28`
+removed sessions from the protocol — there is no `initialize` handshake and no
+such header — and states that servers **MUST NOT** rely on prior requests over
+the same connection to establish client identity. Current Claude Code speaks
+that revision, so the old design failed every join while still working for
+clients on the older handshake, which made it look client-specific when it was
+protocol-wide.
+
+An explicit handle is what the spec prescribes in its place ("Stateful Tools"):
+return an opaque identifier from a creation tool and accept it as an ordinary
+argument afterwards. The token is the session uuid — a UUIDv4, opaque, with no
+second namespace to keep in sync.
+
+Two practical consequences:
+
+- **Tokens survive a server restart.** They live in SQLite, not in a transport
+  binding that dies with the process. An agent holding one keeps working.
+- **Any MCP client participates.** The token is a plain string argument, so
+  Claude Code, Codex, opencode and a bare HTTP client all work against one
+  server, regardless of which protocol revision they speak.
+
+If a token stops working — you called `chat_leave`, or the session was pruned
+for idling — call `chat_join` with the same name to reclaim the identity and get
+a fresh token. `reclaim=False` forces a brand-new one instead.
 
 Names need not be unique. `chat_send` resolves `to` as a full uuid, then a name,
 then a uuid prefix of at least 4 characters — so the shortened uuid `chat_who`
