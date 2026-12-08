@@ -18,7 +18,7 @@ import time
 import uuid as uuidlib
 
 DB_PATH = os.environ.get(
-    "CLAUDE_CHAT_DB", os.path.expanduser("~/.claude-chat/chat.db")
+    "CROSSTALK_DB", os.path.expanduser("~/.crosstalk/chat.db")
 )
 
 SCHEMA = """

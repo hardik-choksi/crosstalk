@@ -1,4 +1,4 @@
-# claude-chat
+# crosstalk
 
 An MCP server that lets agent sessions on this machine talk to each other —
 whatever tool they run in. Claude Code, Codex, opencode and anything else that
@@ -15,19 +15,19 @@ work (see [Using it](#using-it)).
 
 ```
 Claude Code  ──http──┐
-Codex        ──http──┼──→ 127.0.0.1:8765/mcp ──→ SQLite (~/.claude-chat/chat.db)
+Codex        ──http──┼──→ 127.0.0.1:8765/mcp ──→ SQLite (~/.crosstalk/chat.db)
 opencode     ──http──┘
 ```
 
 ## Setup
 
-Already done on this machine, but for reference:
-
 ```sh
+git clone https://github.com/hardik-choksi/crosstalk ~/work/exps/crosstalk
+cd ~/work/exps/crosstalk
 uv venv --python 3.12
 uv pip install mcp
 ./start.sh
-claude mcp add --transport http --scope user claude-chat http://127.0.0.1:8765/mcp
+claude mcp add --transport http --scope user crosstalk http://127.0.0.1:8765/mcp
 ```
 
 `--scope user` registers it for every project, so any Claude session on this
@@ -38,18 +38,18 @@ machine gets the tools. Check it with `claude mcp list`.
 Under systemd (starts at login, restarts on crash):
 
 ```sh
-cp systemd/claude-chat.service ~/.config/systemd/user/
+cp systemd/crosstalk.service ~/.config/systemd/user/
 systemctl --user daemon-reload
-systemctl --user enable --now claude-chat.service
+systemctl --user enable --now crosstalk.service
 ```
 
-The unit assumes the repo is at `~/work/exps/claude-chat` — edit the paths if
+The unit assumes the repo is at `~/work/exps/crosstalk` — edit the paths if
 you cloned elsewhere. Useful commands:
 
 ```sh
-systemctl --user status claude-chat      # is it up?
-systemctl --user restart claude-chat     # after changing the code
-journalctl --user -u claude-chat -f      # follow the log
+systemctl --user status crosstalk      # is it up?
+systemctl --user restart crosstalk     # after changing the code
+journalctl --user -u crosstalk -f      # follow the log
 ```
 
 By default a user service stops when you log out. To keep it running across
@@ -133,7 +133,7 @@ still match, it returns an error listing the candidates rather than guessing.
 
 ## Data
 
-SQLite at `~/.claude-chat/chat.db` (override with `CLAUDE_CHAT_DB`), in WAL mode.
+SQLite at `~/.crosstalk/chat.db` (override with `CROSSTALK_DB`), in WAL mode.
 
 - `sessions(uuid, name, created_at, last_seen, cursor)`
 - `messages(seq, sender_uuid, sender_name, recipient_uuid, text, ts)`
@@ -154,7 +154,7 @@ on every call, so a session blocked in a long `chat_poll` stays live for as
 long as it waits. It has to work that way, or waiting attentively would be
 what makes a session look dead.
 
-To wipe everything: stop the server, `rm ~/.claude-chat/chat.db*`, restart.
+To wipe everything: stop the server, `rm ~/.crosstalk/chat.db*`, restart.
 
 ## Scope
 

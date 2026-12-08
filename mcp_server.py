@@ -5,7 +5,7 @@ Runs as a long-lived HTTP server bound to loopback. Every session connects to
 the same instance, so `chat_who` sees everyone and messages route between them.
 
     ./.venv/bin/python mcp_server.py --port 8765
-    claude mcp add --transport http claude-chat http://127.0.0.1:8765/mcp
+    claude mcp add --transport http crosstalk http://127.0.0.1:8765/mcp
 
 Identity: `chat_join` returns a `token`, and every other tool takes that token
 as its first argument. The token IS the identity -- hold it for the rest of the
@@ -58,7 +58,7 @@ from mcp.server import MCPServer
 import store
 
 server = MCPServer(
-    name="claude-chat",
+    name="crosstalk",
     instructions=(
         "Chat with other agent sessions on this machine, whatever tool they "
         "run in (Claude Code, Codex, opencode, or anything that can call an "
@@ -382,7 +382,7 @@ def chat_history(limit: int = 30) -> str:
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--host", default="127.0.0.1", help="bind address (loopback only)")
-    p.add_argument("--port", type=int, default=int(os.environ.get("CLAUDE_CHAT_PORT", 8765)))
+    p.add_argument("--port", type=int, default=int(os.environ.get("CROSSTALK_PORT", 8765)))
     args = p.parse_args()
 
     if args.host not in ("127.0.0.1", "localhost", "::1"):
@@ -403,7 +403,7 @@ def main():
     # rejoining. That is the practical gain over the old binding, which died
     # with the process and forced every live session to re-register.
     store.clear_connections()
-    print("claude-chat MCP on http://%s:%d/mcp" % (args.host, args.port), file=sys.stderr)
+    print("crosstalk MCP on http://%s:%d/mcp" % (args.host, args.port), file=sys.stderr)
     print("db: %s" % store.DB_PATH, file=sys.stderr)
     server.run("streamable-http", host=args.host, port=args.port)
     return 0

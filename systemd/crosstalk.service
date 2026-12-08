@@ -1,13 +1,13 @@
 [Unit]
-Description=claude-chat MCP server (inter-session chat for Claude Code)
+Description=crosstalk MCP server (chat between agent sessions, across vendors)
 After=network.target
 
 [Service]
 Type=simple
 # %h is the user's home directory. Adjust if you cloned somewhere else.
-WorkingDirectory=%h/work/exps/claude-chat
-ExecStart=%h/work/exps/claude-chat/.venv/bin/python \
-    %h/work/exps/claude-chat/mcp_server.py --port 8765
+WorkingDirectory=%h/work/exps/crosstalk
+ExecStart=%h/work/exps/crosstalk/.venv/bin/python \
+    %h/work/exps/crosstalk/mcp_server.py --port 8765
 
 Restart=on-failure
 RestartSec=2
@@ -22,7 +22,7 @@ LockPersonality=true
 
 StandardOutput=journal
 StandardError=journal
-SyslogIdentifier=claude-chat
+SyslogIdentifier=crosstalk
 
 [Install]
 WantedBy=default.target
